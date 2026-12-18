@@ -927,7 +927,7 @@ export const connectAccountMachineWithGrant = async (machine: AccountMachine, { 
   }
 };
 
-export type SavedInstanceSwitchOutcome = 'active' | 'switched' | 'unavailable';
+export type SavedInstanceSwitchOutcome = 'active' | 'switched' | 'missing' | 'unavailable';
 
 const savedConnectionsAnsweringAs = async (serverId: string): Promise<MobileSavedConnection[]> => {
   const answers = await Promise.all(readConnections().filter((entry) => !pushServerIdOf(entry)).map(async (entry) => {
@@ -950,7 +950,7 @@ export const switchToSavedInstance = async (serverId: string): Promise<SavedInst
   const connections = identified.length > 0 ? identified : await savedConnectionsAnsweringAs(serverId);
   if (connections.length === 0) {
     logConnect('notification:switch-missing', { serverId });
-    return 'unavailable';
+    return 'missing';
   }
   return switchToConnections(connections, serverId);
 };

@@ -1592,7 +1592,7 @@ describe('push notifications across saved instances', () => {
         expect(getRuntimeApiBaseUrl()).toBe('https://b.example');
         expect(getRuntimeKey()).toBe('server:srv-b');
         expect(await switchToSavedInstance('srv-b')).toBe('active');
-        expect(await switchToSavedInstance('missing')).toBe('unavailable');
+        expect(await switchToSavedInstance('missing')).toBe('missing');
       } finally {
         fetchSpy.mockRestore();
         switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null, runtimeKey: '' });

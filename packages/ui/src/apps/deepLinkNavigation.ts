@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { Capacitor } from '@capacitor/core';
 
 import { isCapacitorApp } from '@/lib/platform';
+import { useNodesStore } from '@/lib/locations/nodes-store';
+import { captureRuntimeInstance, getRuntimeApiBaseUrl } from '@/lib/runtime-switch';
 import { withDeadline } from '@/lib/timing/withDeadline';
 import { accountActions, accountsAvailableIn, useOpenChamberAccountStore } from '@/stores/useOpenChamberAccountStore';
 import { subscribeToNativeShortcutRequests } from '@/lib/nativeShortcutRequests';
@@ -21,9 +23,9 @@ import { createSessionDraftId } from '@/stores/useSessionDraftsStore';
 import { useQuotaStore } from '@/stores/useQuotaStore';
 import type { QuotaProviderId } from '@/types';
 import { useInputStore } from '@/sync/input-store';
-import { useSessionUIStore } from '@/sync/session-ui-store';
+import { getAdmissionNavigationRevision, useSessionUIStore } from '@/sync/session-ui-store';
 import { guardGuestPageLeave } from '@/lib/guests/page-dirty';
-import { openSession, openSessionForNotice } from '@/lib/router/openSessionFromRoute';
+import { openSession, openSessionForNotice, openSessionOnMachine } from '@/lib/router/openSessionFromRoute';
 import { openWorkflowRunFromLink } from '@/lib/workflows/panel';
 import { isLinkIdentifier } from '@/lib/router/messageFocus';
 import { requestTrackerItemOpen } from '@/lib/trackerItemRequests';
@@ -54,7 +56,9 @@ type SharedFilesIntent = {
   accept?: () => void;
 };
 
-type NavigationIntent = DeepLinkIntent | ShortcutNewSessionIntent;
+type HubMachineSessionIntent = { type: 'hub-machine-session'; sessionId: string; machineServerId: string };
+
+type NavigationIntent = DeepLinkIntent | ShortcutNewSessionIntent | HubMachineSessionIntent;
 
 export type InstanceTarget = { serverId?: string; instanceId?: string };
 
@@ -102,6 +106,31 @@ export const openSharedFilesSession = (intent: SharedFilesIntent): boolean => {
   return true;
 };
 
+const MACHINE_TAP_WAIT_MS = 60_000;
+
+let latestTap: { at: number; navigation: number; runtime: (() => boolean) | null } = { at: 0, navigation: 0, runtime: null };
+let unconfirmedServer: { isCurrent: () => boolean; activeAgain: boolean } | null = null;
+
+const machineTapLapsed = (): boolean => Date.now() - latestTap.at >= MACHINE_TAP_WAIT_MS
+  || latestTap.navigation !== getAdmissionNavigationRevision()
+  || latestTap.runtime?.() === false;
+
+const machineWithServerId = (serverId: string) => {
+  for (const mark of useNodesStore.getState().nodes.values()) if (mark.serverId === serverId) return mark;
+  return null;
+};
+
+const openHubMachineSession = (intent: HubMachineSessionIntent): boolean => {
+  if (machineTapLapsed()) return true;
+  if (unconfirmedServer?.isCurrent()) return false;
+  const machine = machineWithServerId(intent.machineServerId);
+  if (!machine) return useNodesStore.getState().loaded;
+  guardGuestPageLeave(() => {
+    void openSessionOnMachine(intent.sessionId, machine.id);
+  });
+  return true;
+};
+
 const execute = (intent: NavigationIntent): boolean => {
   switch (intent.type) {
     case 'shortcut-new-session':
@@ -127,6 +156,9 @@ const execute = (intent: NavigationIntent): boolean => {
       });
       return true;
     }
+
+    case 'hub-machine-session':
+      return openHubMachineSession(intent);
 
     case 'account-api':
       return true;
@@ -212,7 +244,11 @@ const execute = (intent: NavigationIntent): boolean => {
 
 type LinkReadiness = 'offline' | 'connected' | 'initialized';
 
-export const createDeepLinkQueue = <Intent extends { type: string } & InstanceTarget>(run: (intent: Intent) => boolean) => {
+export const createDeepLinkQueue = <Intent extends { type: string } & InstanceTarget>(
+  run: (intent: Intent) => boolean,
+  whenServerMissing: (intent: Intent) => Intent | null = () => null,
+  holdsSession: (intent: Intent) => boolean = (intent) => intent.type === 'session',
+) => {
   let readiness: LinkReadiness = 'offline';
   let pending: Intent | null = null;
   let switchToServer: InstanceSwitcher | null = null;
@@ -222,6 +258,10 @@ export const createDeepLinkQueue = <Intent extends { type: string } & InstanceTa
   const switchThenFlush = (switcher: InstanceSwitcher, target: InstanceTarget, key: string): Promise<void> => switcher(target).then((outcome) => {
     switching = null;
     if (!pending || targetKey(pending) !== key) return flush();
+    if (outcome === 'missing') {
+      pending = whenServerMissing(pending);
+      return flush();
+    }
     if (outcome === 'unavailable') {
       pending = null;
       return undefined;
@@ -255,7 +295,7 @@ export const createDeepLinkQueue = <Intent extends { type: string } & InstanceTa
   };
 
   return {
-    hasPendingSession: () => pending?.type === 'session',
+    hasPendingSession: () => pending !== null && holdsSession(pending),
     take: (matches: (intent: Intent) => boolean): Intent | null => {
       if (!pending || switching || !matches(pending)) return null;
       const taken = pending;
@@ -276,8 +316,40 @@ export const createDeepLinkQueue = <Intent extends { type: string } & InstanceTa
   };
 };
 
-const queue = createDeepLinkQueue<NavigationIntent>(execute);
+const throughConnectedHub = (intent: NavigationIntent): NavigationIntent | null => (
+  intent.type === 'session' && intent.serverId && !intent.workflowRunId
+    ? { type: 'hub-machine-session', sessionId: intent.sessionId, machineServerId: intent.serverId }
+    : null
+);
+
+const holdsSession = (intent: NavigationIntent): boolean => intent.type === 'session'
+  || (intent.type === 'hub-machine-session' && !machineTapLapsed() && machineWithServerId(intent.machineServerId) !== null);
+
+const queue = createDeepLinkQueue<NavigationIntent>(execute, throughConnectedHub, holdsSession);
 export const hasPendingSessionLink = queue.hasPendingSession;
+useNodesStore.subscribe((state, previous) => {
+  if (state.nodes !== previous.nodes || state.loaded !== previous.loaded) queueMicrotask(() => void queue.flush());
+});
+
+export const noteAppActive = (active: boolean): void => {
+  if (active) {
+    if (unconfirmedServer) unconfirmedServer.activeAgain = true;
+    return;
+  }
+  if (unconfirmedServer && !unconfirmedServer.activeAgain && unconfirmedServer.isCurrent()) return;
+  unconfirmedServer = getRuntimeApiBaseUrl() ? { isCurrent: captureRuntimeInstance(), activeAgain: false } : null;
+};
+
+export const confirmServerAfterResume = async <Outcome extends string>(resume: () => Promise<Outcome>, stillCurrent: () => boolean): Promise<Outcome> => {
+  const unconfirmed = unconfirmedServer;
+  const startedActive = unconfirmed?.activeAgain === true;
+  const outcome = await resume();
+  if (startedActive && unconfirmedServer === unconfirmed && outcome === 'unchanged' && stillCurrent()) {
+    unconfirmedServer = null;
+    void queue.flush();
+  }
+  return outcome;
+};
 const shareQueue = createDeepLinkQueue<SharedFilesIntent>(openSharedFilesSession);
 useProjectsStore.subscribe((state, previous) => {
   if (
@@ -338,6 +410,7 @@ const routeDeepLinkIntent = (intent: NavigationIntent): void => {
     offlinePages();
     return;
   }
+  latestTap = { at: Date.now(), navigation: getAdmissionNavigationRevision(), runtime: getRuntimeApiBaseUrl() ? captureRuntimeInstance() : null };
   void queue.apply(intent);
 };
 

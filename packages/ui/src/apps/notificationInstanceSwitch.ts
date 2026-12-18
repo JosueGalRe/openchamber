@@ -29,7 +29,7 @@ const connectThroughAccount = async (instanceId: string): Promise<SavedInstanceS
 export const switchToNotifiedInstance = async ({ serverId, instanceId }: InstanceTarget): Promise<SavedInstanceSwitchOutcome> => {
   if (serverId) {
     const outcome = await switchToSavedInstance(serverId);
-    if (outcome !== 'unavailable') return outcome;
+    if (outcome !== 'unavailable' && (outcome !== 'missing' || !instanceId)) return outcome;
   }
   if (!instanceId) return 'unavailable';
   const saved = await switchToSavedAccountInstance(instanceId);
